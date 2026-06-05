@@ -1,6 +1,7 @@
-import os
+import io
 import csv
-from pathlib import Path
+import zipfile
+from datetime import datetime
 
 import qrcode
 import streamlit as st
@@ -11,8 +12,6 @@ from PIL import Image, ImageDraw, ImageFont
 # CONFIGURAÇÕES GERAIS
 # ======================================================
 
-PASTA_PADRAO_SAIDA = "qrcodes_app_saida"
-ARQUIVO_CONTROLE = "controle_qrcodes.csv"
 TAMANHO_LOTE = 10000
 
 
@@ -31,17 +30,20 @@ def formatar_codigo(numero: int, digitos: int) -> str:
 
 def carregar_fonte(tamanho_fonte: int):
     """
-    Tenta carregar Arial no Windows.
+    Tenta carregar uma fonte comum.
     Se não encontrar, usa a fonte padrão do Pillow.
     """
     fontes_possiveis = [
-        r"C:\Windows\Fonts\arial.ttf",
-        r"C:\Windows\Fonts\calibri.ttf",
+        "arial.ttf",
+        "calibri.ttf",
+        "DejaVuSans.ttf",
     ]
 
-    for caminho_fonte in fontes_possiveis:
-        if os.path.exists(caminho_fonte):
-            return ImageFont.truetype(caminho_fonte, tamanho_fonte)
+    for fonte in fontes_possiveis:
+        try:
+            return ImageFont.truetype(fonte, tamanho_fonte)
+        except Exception:
+            pass
 
     return ImageFont.load_default()
 
@@ -49,6 +51,7 @@ def carregar_fonte(tamanho_fonte: int):
 def gerar_qrcode_base(conteudo: str, box_size: int, border: int) -> Image.Image:
     """
     Gera a imagem base do QR Code.
+    O conteúdo gravado dentro do QR Code será exatamente o texto recebido.
     """
     qr = qrcode.QRCode(
         version=1,
@@ -127,18 +130,31 @@ def gerar_qrcode_final(
     )
 
 
-def criar_pasta_lote(pasta_saida: Path, numero: int, numero_final: int) -> Path:
+def montar_nome_lote(numero_inicial: int, numero_final: int, indice: int) -> str:
     """
-    Cria subpastas por lote para não colocar arquivos demais em uma única pasta.
+    Monta o nome da pasta de lote dentro do ZIP.
+    O lote é calculado considerando o intervalo escolhido pelo usuário.
     """
-    lote_inicio = ((numero - 1) // TAMANHO_LOTE) * TAMANHO_LOTE + 1
+    lote_indice = (indice - 1) // TAMANHO_LOTE
+    lote_inicio = numero_inicial + (lote_indice * TAMANHO_LOTE)
     lote_fim = min(lote_inicio + TAMANHO_LOTE - 1, numero_final)
 
-    nome_pasta_lote = f"lote_{lote_inicio:05d}_a_{lote_fim:05d}"
-    caminho_pasta_lote = pasta_saida / nome_pasta_lote
-    caminho_pasta_lote.mkdir(parents=True, exist_ok=True)
+    return f"lote_{lote_inicio:05d}_a_{lote_fim:05d}"
 
-    return caminho_pasta_lote
+
+def normalizar_nome_zip(nome_zip: str) -> str:
+    """
+    Garante que o arquivo final termine com .zip.
+    """
+    nome_zip = nome_zip.strip()
+
+    if not nome_zip:
+        nome_zip = "qrcodes.zip"
+
+    if not nome_zip.lower().endswith(".zip"):
+        nome_zip += ".zip"
+
+    return nome_zip
 
 
 # ======================================================
@@ -155,7 +171,12 @@ st.title("Gerador de QR Codes Sequenciais")
 
 st.write(
     "Informe o número inicial e final para gerar QR Codes em sequência. "
-    "Você também pode escolher se deseja escrever um texto embaixo da imagem."
+    "Ao final, o sistema disponibiliza um arquivo ZIP para download."
+)
+
+st.warning(
+    "Para grandes volumes, teste primeiro com poucos QR Codes. "
+    "Gerar milhares de imagens pode demorar e consumir memória do navegador/servidor."
 )
 
 st.divider()
@@ -187,9 +208,10 @@ digitos = st.number_input(
     help="Exemplo: com 5 dígitos, o número 1 vira 00001.",
 )
 
-pasta_saida_digitada = st.text_input(
-    "Nome da pasta de saída",
-    value=PASTA_PADRAO_SAIDA,
+nome_zip = st.text_input(
+    "Nome do arquivo ZIP",
+    value="qrcodes.zip",
+    help="Exemplo: qrcodes_cliente_x.zip",
 )
 
 st.divider()
@@ -217,15 +239,13 @@ escrever_texto_embaixo = st.checkbox(
     value=False,
 )
 
-texto_modelo = ""
-
 if escrever_texto_embaixo:
     texto_modelo = st.text_input(
         "Texto embaixo",
         value="{codigo}",
         help=(
             "Use {codigo} para colocar o código formatado. "
-            "Exemplo: QR {codigo} vira QR 00001."
+            "Exemplo: Patrimônio {codigo} vira Patrimônio 00001."
         ),
     )
 
@@ -253,6 +273,7 @@ if escrever_texto_embaixo:
         step=1,
     )
 else:
+    texto_modelo = ""
     tamanho_fonte = 24
     espaco_acima_texto = 10
     margem_inferior = 20
@@ -261,42 +282,67 @@ st.divider()
 
 quantidade = int(numero_final) - int(numero_inicial) + 1
 
-st.write(f"Quantidade de QR Codes a gerar: **{quantidade}**")
+if quantidade > 0:
+    primeiro_codigo = formatar_codigo(int(numero_inicial), int(digitos))
+    ultimo_codigo = formatar_codigo(int(numero_final), int(digitos))
 
-if quantidade <= 0:
+    st.write(f"Quantidade de QR Codes a gerar: **{quantidade}**")
+    st.write(f"Primeiro código: `{primeiro_codigo}`")
+    st.write(f"Último código: `{ultimo_codigo}`")
+else:
     st.error("O número final precisa ser maior ou igual ao número inicial.")
 
-if quantidade > 100000:
+if quantidade > 20000:
     st.warning(
-        "Você está tentando gerar mais de 100.000 QR Codes. "
-        "Isso pode demorar bastante e ocupar muito espaço em disco."
+        "Você está tentando gerar mais de 20.000 QR Codes. "
+        "Pode funcionar, mas o arquivo ZIP pode ficar grande e o processo pode demorar."
     )
 
-botao_gerar = st.button("Gerar QR Codes", type="primary")
+if quantidade > 100000:
+    st.error(
+        "Por segurança, este app está limitado a 100.000 QR Codes por geração. "
+        "Reduza o intervalo."
+    )
+
+botao_gerar = st.button("Gerar arquivo ZIP", type="primary")
 
 
 # ======================================================
-# EXECUÇÃO DA GERAÇÃO
+# GERAÇÃO DO ZIP
 # ======================================================
 
-if botao_gerar and quantidade > 0:
-    pasta_saida = Path(pasta_saida_digitada)
-    pasta_saida.mkdir(parents=True, exist_ok=True)
+if botao_gerar:
+    if quantidade <= 0:
+        st.stop()
 
-    caminho_csv = pasta_saida / ARQUIVO_CONTROLE
+    if quantidade > 100000:
+        st.stop()
+
+    nome_zip_final = normalizar_nome_zip(nome_zip)
 
     barra_progresso = st.progress(0)
     status = st.empty()
 
-    try:
-        with open(caminho_csv, mode="w", newline="", encoding="utf-8") as arquivo_csv:
-            escritor = csv.writer(arquivo_csv, delimiter=";")
-            escritor.writerow(["numero", "conteudo_qrcode", "texto_embaixo", "arquivo"])
+    zip_buffer = io.BytesIO()
+    csv_buffer = io.StringIO(newline="")
 
+    escritor_csv = csv.writer(csv_buffer, delimiter=";")
+    escritor_csv.writerow([
+        "numero",
+        "conteudo_qrcode",
+        "texto_embaixo",
+        "arquivo_no_zip",
+    ])
+
+    try:
+        with zipfile.ZipFile(zip_buffer, mode="w", compression=zipfile.ZIP_DEFLATED) as arquivo_zip:
             total = quantidade
 
-            for indice, numero in enumerate(range(int(numero_inicial), int(numero_final) + 1), start=1):
-                conteudo_qrcode = formatar_codigo(numero, int(digitos))
+            for indice, numero in enumerate(
+                range(int(numero_inicial), int(numero_final) + 1),
+                start=1,
+            ):
+                conteudo_qrcode = formatar_codigo(int(numero), int(digitos))
 
                 if escrever_texto_embaixo:
                     texto_embaixo = texto_modelo.replace("{codigo}", conteudo_qrcode)
@@ -304,45 +350,85 @@ if botao_gerar and quantidade > 0:
                 else:
                     texto_embaixo = ""
 
-                caminho_pasta_lote = criar_pasta_lote(
-                    pasta_saida=pasta_saida,
-                    numero=numero,
-                    numero_final=int(numero_final),
-                )
-
-                nome_arquivo = f"{conteudo_qrcode}.png"
-                caminho_arquivo = caminho_pasta_lote / nome_arquivo
-
                 imagem_final = gerar_qrcode_final(
                     conteudo_qrcode=conteudo_qrcode,
                     escrever_texto_embaixo=escrever_texto_embaixo,
                     texto_embaixo=texto_embaixo,
-                    box_size=box_size,
-                    border=border,
-                    tamanho_fonte=tamanho_fonte,
-                    espaco_acima_texto=espaco_acima_texto,
-                    margem_inferior=margem_inferior,
+                    box_size=int(box_size),
+                    border=int(border),
+                    tamanho_fonte=int(tamanho_fonte),
+                    espaco_acima_texto=int(espaco_acima_texto),
+                    margem_inferior=int(margem_inferior),
                 )
 
-                imagem_final.save(caminho_arquivo)
+                imagem_buffer = io.BytesIO()
+                imagem_final.save(imagem_buffer, format="PNG")
 
-                escritor.writerow([
+                nome_lote = montar_nome_lote(
+                    numero_inicial=int(numero_inicial),
+                    numero_final=int(numero_final),
+                    indice=int(indice),
+                )
+
+                nome_arquivo_png = f"{conteudo_qrcode}.png"
+                caminho_no_zip = f"{nome_lote}/{nome_arquivo_png}"
+
+                arquivo_zip.writestr(caminho_no_zip, imagem_buffer.getvalue())
+
+                escritor_csv.writerow([
                     numero,
                     conteudo_qrcode,
                     texto_embaixo,
-                    str(caminho_arquivo),
+                    caminho_no_zip,
                 ])
 
-                progresso = indice / total
-                barra_progresso.progress(progresso)
-
-                if indice % 100 == 0 or indice == total:
+                if indice % 50 == 0 or indice == total:
+                    progresso = indice / total
+                    barra_progresso.progress(progresso)
                     status.write(f"Gerando... {indice} de {total}")
 
-        st.success("QR Codes gerados com sucesso!")
-        st.write(f"Pasta de saída: `{pasta_saida.resolve()}`")
-        st.write(f"Arquivo de controle: `{caminho_csv.resolve()}`")
+            arquivo_zip.writestr(
+                "controle_qrcodes.csv",
+                csv_buffer.getvalue().encode("utf-8-sig"),
+            )
+
+        zip_buffer.seek(0)
+
+        st.session_state["zip_bytes"] = zip_buffer.getvalue()
+        st.session_state["zip_file_name"] = nome_zip_final
+        st.session_state["zip_created_at"] = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+
+        barra_progresso.progress(1.0)
+        status.write("ZIP gerado com sucesso.")
+
+        st.success("Arquivo ZIP gerado com sucesso!")
 
     except Exception as erro:
-        st.error("Ocorreu um erro durante a geração.")
+        st.error("Ocorreu um erro durante a geração do ZIP.")
         st.exception(erro)
+
+
+# ======================================================
+# BOTÃO DE DOWNLOAD
+# ======================================================
+
+if "zip_bytes" in st.session_state:
+    st.divider()
+
+    st.subheader("Download")
+
+    st.write(f"Arquivo gerado em: **{st.session_state['zip_created_at']}**")
+    st.write(f"Nome do arquivo: `{st.session_state['zip_file_name']}`")
+
+    st.download_button(
+        label="Baixar QR Codes em ZIP",
+        data=st.session_state["zip_bytes"],
+        file_name=st.session_state["zip_file_name"],
+        mime="application/zip",
+        type="primary",
+    )
+
+    st.info(
+        "Se você alterar qualquer configuração acima, clique novamente em "
+        "'Gerar arquivo ZIP' antes de baixar."
+    )
